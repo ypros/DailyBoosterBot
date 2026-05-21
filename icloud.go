@@ -136,8 +136,6 @@ func parseICSDetails(icsData string) (*EventDetails, error) {
 
 			details.Summary = "Новое событие"
 			details.Location = ""
-			details.Start = time.Now()
-			details.End = details.Start.Add(1 * time.Hour)
 
 			summary := child.Props.Get(ical.PropSummary)
 			if summary != nil {
@@ -154,11 +152,18 @@ func parseICSDetails(icsData string) (*EventDetails, error) {
 			if startProp != nil {
 				details.Start, _ = time.Parse("20060102T150405", startProp.Value)
 			}
+			if details.Start.IsZero() {
+				details.Start = time.Now().Truncate(time.Hour).Add(time.Hour)
+			}
 			
 			endProp := child.Props.Get(ical.PropDateTimeEnd)
 			if endProp != nil {
 				details.End, _ = time.Parse("20060102T150405", endProp.Value)
 			}
+			if details.End.IsZero() {
+				details.End = details.Start.Add(time.Hour)
+			}
+			
 			break
 		}
 	}
