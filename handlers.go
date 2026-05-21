@@ -27,14 +27,18 @@ var (
 )
 
 // ---------- Сессии для выбора действия с ICS ----------
+type EventDetails struct {
+	Summary  string
+	Location string
+	Start    time.Time
+	End      time.Time
+}
+
 type ICSActionSession struct {
 	ChatID        int64
 	QuestionMsgID int
 	ICSData       string
-	Summary       string
-	Location      string
-	Start         time.Time
-	End           time.Time
+	Event         EventDetails
 }
 
 var (
@@ -142,8 +146,7 @@ func handleCallback(bot *tgbotapi.BotAPI, ai *openai.Client, cb *tgbotapi.Callba
 	case "no":
 		answer := tgbotapi.NewCallback(cb.ID, "Отмена")
 		_, _ = bot.Request(answer)
-		msg := tgbotapi.NewEditMessageText(chatID, messageID, "❌ Обработка отменена.")
-		_, _ = bot.Send(msg)
+		sendOrEdit(bot, chatID, messageID, "❌ Обработка отменена.")
 		sessionsMu.Lock()
 		delete(sessions, chatID)
 		sessionsMu.Unlock()
@@ -187,21 +190,18 @@ func handleICSCallback(bot *tgbotapi.BotAPI, cb *tgbotapi.CallbackQuery, session
 		_, _ = bot.Request(answer)
 
 		if iCloudCalendar == nil {
-			msg := tgbotapi.NewMessage(chatID, "Календарь iCloud не настроен.")
-			_, _ = bot.Send(msg)
+			sendOrEdit(bot, cb.Message.Chat.ID, 0, "Календарь iCloud не настроен.")
 			break
 		}
-		err := iCloudCalendar.CreateEvent("work/", session.Summary, session.Location, session.Start, session.End)
+
+		event := session.Event
+		err := iCloudCalendar.CreateEvent("work/", event.Summary, event.Location, event.Start, event.End)
 		if err != nil {
 			log.Printf("Ошибка создания события в iCloud: %v", err)
-			msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("Не удалось создать событие в iCloud: %v", err))
-			_, _ = bot.Send(msg)
+			sendOrEdit(bot, cb.Message.Chat.ID, 0, fmt.Sprintf("Не удалось создать событие в iCloud: %v", err))
 		} else {
-			//_, _ = bot.Send(tgbotapi.NewDeleteMessage(chatID, messageID))
-			//msg := tgbotapi.NewMessage(chatID, "✅ Событие добавлено в ваш календарь iCloud!")
-			newText := strings.Replace(cb.Message.Text, "❓ Выберите действие:", "✅ Событие добавлено в календарь", 1)
-			msg := tgbotapi.NewEditMessageText(cb.Message.Chat.ID, cb.Message.MessageID, newText)
-			_, _ = bot.Send(msg)
+			newText := formatEventInfoDone(&event)
+			sendOrEdit(bot, cb.Message.Chat.ID, cb.Message.MessageID, newText)
 		}
 
 	default:
@@ -257,25 +257,25 @@ func handleModelsCommand(bot *tgbotapi.BotAPI, chatID int64) {
 
 	req, _ := http.NewRequest("GET", "https://openrouter.ai/api/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+os.Getenv("OPENROUTER_API_KEY"))
-	req.Header.Set("HTTP-Referer", "https://t.me/CalendarBoosterBot")
+	req.Header.Set("HTTP-Referer", "https://t.me/your_bot_username")
 	req.Header.Set("X-Title", "Telegram ICS Bot")
 
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
-		editErrorMessage(bot, chatID, sentMsg.MessageID, "Ошибка при обращении к OpenRouter.")
+		sendOrEdit(bot, chatID, sentMsg.MessageID, "Ошибка при обращении к OpenRouter.")
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		editErrorMessage(bot, chatID, sentMsg.MessageID, fmt.Sprintf("OpenRouter вернул ошибку: %s", resp.Status))
+		sendOrEdit(bot, chatID, sentMsg.MessageID, fmt.Sprintf("OpenRouter вернул ошибку: %s", resp.Status))
 		return
 	}
 
 	var modelsResp modelResponse
 	if err := json.NewDecoder(resp.Body).Decode(&modelsResp); err != nil {
-		editErrorMessage(bot, chatID, sentMsg.MessageID, "Ошибка при обработке ответа.")
+		sendOrEdit(bot, chatID, sentMsg.MessageID, "Ошибка при обработке ответа.")
 		return
 	}
 
@@ -303,20 +303,14 @@ func handleModelsCommand(bot *tgbotapi.BotAPI, chatID int64) {
 		parts := splitMessage(responseText, 4000)
 		for i, part := range parts {
 			if i == 0 {
-				edit := tgbotapi.NewEditMessageText(chatID, sentMsg.MessageID, part)
-				edit.ParseMode = "HTML"
-				_, _ = bot.Send(edit)
+				sendOrEdit(bot, chatID, sentMsg.MessageID, part)
 			} else {
-				newMsg := tgbotapi.NewMessage(chatID, part)
-				newMsg.ParseMode = "HTML"
-				_, _ = bot.Send(newMsg)
+				sendOrEdit(bot, chatID, 0, part)
 			}
 		}
 		return
 	}
-	edit := tgbotapi.NewEditMessageText(chatID, sentMsg.MessageID, responseText)
-	edit.ParseMode = "HTML"
-	_, _ = bot.Send(edit)
+	sendOrEdit(bot, chatID, sentMsg.MessageID, responseText)
 }
 
 // ---------- LLM и ICS обработка ----------
@@ -347,9 +341,9 @@ func processWithLLM(bot *tgbotapi.BotAPI, ai *openai.Client, chatID int64, text 
 	// Формируем сообщение с кнопками выбора действия
 	msgText := formatEventInfo(details)
 	var buttons []tgbotapi.InlineKeyboardButton
-	buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData("Получить ICS файл", "ics_file"))
+	buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData("Получить ICS", "ics_file"))
 	if iCloudCalendar != nil {
-		buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData("Добавить в календарь", "ics_calendar"))
+		buttons = append(buttons, tgbotapi.NewInlineKeyboardButtonData("Добавить в 📅", "ics_calendar"))
 	}
 	keyboard := tgbotapi.NewInlineKeyboardMarkup(tgbotapi.NewInlineKeyboardRow(buttons...))
 
@@ -391,10 +385,7 @@ func processWithLLM(bot *tgbotapi.BotAPI, ai *openai.Client, chatID int64, text 
 		ChatID:        chatID,
 		QuestionMsgID: questionMsgID,
 		ICSData:       icsContent,
-		Summary:       details.Summary,
-		Location:      details.Location,
-		Start:         details.Start,
-		End:           details.End,
+		Event:         *details,
 	}
 	icsSessionsMu.Unlock()
 }
@@ -402,23 +393,30 @@ func processWithLLM(bot *tgbotapi.BotAPI, ai *openai.Client, chatID int64, text 
 func formatEventInfo(details *EventDetails) string {
 	var sb strings.Builder
 	sb.WriteString("<b>Событие успешно обработано!</b>\n\n")
+	sb.WriteString(EventInfo(details))
+	sb.WriteString("\n❓ Выберите действие:")
+
+	return sb.String()
+}
+
+func formatEventInfoDone(details *EventDetails) string {
+	var sb strings.Builder
+	sb.WriteString("✅ <b>Событие добавлено в календарь</b>\n\n")
+	sb.WriteString(EventInfo(details))
+
+	return sb.String()
+}
+
+func EventInfo(details *EventDetails) string {
+	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>Название:</b> %s\n", details.Summary))
 	if details.Location != "" {
 		sb.WriteString(fmt.Sprintf("<b>Место:</b> %s\n", details.Location))
 	}
 	sb.WriteString(fmt.Sprintf("<b>Начало:</b> %s\n", details.Start.Format("02.01.2006 15:04")))
 	sb.WriteString(fmt.Sprintf("<b>Окончание:</b> %s\n", details.End.Format("02.01.2006 15:04")))
-	sb.WriteString("\n❓ Выберите действие:")
 
 	return sb.String()
-}
-
-// ---------- Вспомогательные функции ----------
-type EventDetails struct {
-	Summary  string
-	Location string
-	Start    time.Time
-	End      time.Time
 }
 
 func extractICS(text string) string {
@@ -432,16 +430,6 @@ func extractICS(text string) string {
 	}
 	end += start + len("END:VCALENDAR")
 	return text[start:end]
-}
-
-func sendOrEdit(bot *tgbotapi.BotAPI, chatID int64, msgID int, text string) {
-	if msgID != 0 {
-		edit := tgbotapi.NewEditMessageText(chatID, msgID, text)
-		_, _ = bot.Send(edit)
-	} else {
-		msg := tgbotapi.NewMessage(chatID, text)
-		_, _ = bot.Send(msg)
-	}
 }
 
 func splitMessage(text string, chunkSize int) []string {
@@ -461,7 +449,14 @@ func splitMessage(text string, chunkSize int) []string {
 	return chunks
 }
 
-func editErrorMessage(bot *tgbotapi.BotAPI, chatID int64, messageID int, text string) {
-	edit := tgbotapi.NewEditMessageText(chatID, messageID, text)
-	_, _ = bot.Send(edit)
+func sendOrEdit(bot *tgbotapi.BotAPI, chatID int64, msgID int, text string) {
+	if msgID != 0 {
+		edit := tgbotapi.NewEditMessageText(chatID, msgID, text)
+		edit.ParseMode = "HTML"
+		_, _ = bot.Send(edit)
+	} else {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ParseMode = "HTML"
+		_, _ = bot.Send(msg)
+	}
 }
